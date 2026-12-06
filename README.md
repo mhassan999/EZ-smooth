@@ -58,6 +58,8 @@ They apply at once, even while running, and are kept in `%APPDATA%\EZ-smooth\set
 | Graphics card | Automatic, or a card by name | Automatic takes the fastest. |
 | Frame rate counter | Off, On | Shows pictures per second and the video's own rate at the video's top left. It is drawn in its own layer above the frames; the frames themselves are never drawn on. The dot is green while frames are being made. |
 
+| Check for updates | Check | Asks GitHub for a newer version, only when you click. If there is one, it asks before downloading anything; the new exe is saved next to this one, and it asks again before opening it. Nothing happens on its own. |
+
 The counter can read one less for a second after a shot change, because no frame is made
 across the cut.
 
@@ -140,6 +142,7 @@ PowerShell pipe its output to see it, for example
 | `--adapters` | Graphics cards, fastest first, with their IDs and memory. |
 | `--attach "<title text>" [--seconds N] [--flow auto\|full\|half] [--lookahead MS] [--sound on\|off] [--sound-offset MS]` | Smooths the first window whose title contains the text and prints a status line every second. |
 | `--test-player [--size WxH] [--fps F] [--cut-every FRAMES] [--fullscreen] [--sound LEVEL]` | A moving test pattern with shot changes (and quiet ticks with `--sound`), to try EZ-smooth on. |
+| `--check-update` | Shows the latest version on GitHub. Downloads nothing. |
 | `--audio-sessions` | Every app's sound level on every output. Changes nothing. |
 | `--audio-test` | Measures the sound sync with test sounds. This plays sound. |
 | `--rife <a.bgra> <b.bgra> <w> <h> <out.bgra> [--half] [--bench N]` | RIFE on two raw frames; with `--bench`, its speed. |
@@ -161,7 +164,8 @@ The texts are in `assets\` and inside the exe (`--licenses`).
 
 ## Versions
 - **0.3.0**: renamed to EZ-smooth; an icon in the notification area with Open, Smooth or
-  Stop, and Exit.
+  Stop, and Exit; Check for updates in the settings (only when you click, and only with
+  your yes).
 - **0.2.0**: live. A window in the EZ-vert style with Lossless Scaling's workflow; RIFE on
   Direct3D 11 compute; colour-aware shot-change checks; sound delayed with the picture.
 - **0.1.x**: an offline renderer that wrote a 2x file.

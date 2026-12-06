@@ -26,7 +26,7 @@ use std::sync::atomic::{AtomicIsize, AtomicU32, Ordering::Relaxed};
 
 // Layout, in design px (times the DPI scale).
 const W: f32 = 400.0;
-const H: f32 = 610.0;
+const H: f32 = 656.0;
 const HEADER: f32 = 52.0;
 const PAD: f32 = 16.0;
 const BTN_Y: f32 = 68.0;
@@ -35,7 +35,7 @@ const CARD_Y: f32 = 148.0;
 const CARD_H: f32 = 104.0;
 const ROWS_Y: f32 = 286.0;
 const ROW_H: f32 = 46.0;
-const FOOT_Y: f32 = 570.0;
+const FOOT_Y: f32 = 616.0;
 const PILL_H: f32 = 28.0;
 
 /// Seconds to pick the player after pressing Smooth.
@@ -56,6 +56,7 @@ enum Hit {
     Opt(u8, u8),
     Step(i8),
     Gpu,
+    Update,
 }
 
 /// What a click leads to that must run outside the window's state (it pumps messages).
@@ -64,12 +65,35 @@ enum After {
     Close,
     Minimize,
     GpuMenu(i32, i32),
+    /// ask before downloading this release
+    UpdateAsk,
 }
+
+/// Where "Check for updates" stands. It only runs when the user clicks it.
+enum Upd {
+    Idle,
+    Checking,
+    Current,
+    Found(crate::update::Release),
+    Downloading(String),
+    Failed(String),
+}
+
+/// A background check or download, done: posted to the window.
+const WM_UPDATE: u32 = WM_APP + 2;
+enum UpdDone {
+    Checked(Result<crate::update::Release, String>),
+    Downloaded(Result<std::path::PathBuf, String>),
+}
+static UPD_DONE: std::sync::Mutex<Option<UpdDone>> = std::sync::Mutex::new(None);
+/// The single-instance lock, let go before a new version starts.
+static MUTEX: AtomicIsize = AtomicIsize::new(0);
 
 enum Control {
     Pills(&'static [&'static str], usize),
     Stepper(String),
     Chip(String),
+    Button(String),
 }
 
 /// The settings and the window's place, kept in %APPDATA%\EZ-smooth\settings.txt.
@@ -172,6 +196,7 @@ struct App {
     /// a short message under the button, until then
     flash: Option<(String, u32, Instant)>,
     hotkey: bool,
+    update: Upd,
     /// the pixels last drawn (BGRA, opaque)
     bits: Vec<u32>,
 }
@@ -238,6 +263,17 @@ impl App {
             ("Sound offset", "Only for a player whose own sound is off".into(), Control::Stepper(if s.sound_offset_ms == 0.0 { "0 ms".into() } else { format!("{:+.0} ms", s.sound_offset_ms) })),
             ("Graphics card", gpu_sub, Control::Chip(gpu)),
             ("Frame rate counter", "Shown over the video, never in it".into(), Control::Pills(&["Off", "On"], s.fps_counter as usize)),
+            {
+                let (sub, button) = match &self.update {
+                    Upd::Idle => ("Only when you click, never on its own".to_string(), "Check"),
+                    Upd::Checking => ("Asking GitHub\u{2026}".into(), "Check"),
+                    Upd::Current => (format!("You have the latest ({})", env!("CARGO_PKG_VERSION")), "Check"),
+                    Upd::Found(r) => (format!("EZ-smooth {} is out", r.version), "Update\u{2026}"),
+                    Upd::Downloading(v) => (format!("Downloading {v}\u{2026}"), "Update\u{2026}"),
+                    Upd::Failed(e) => (format!("Couldn't check: {e}"), "Check"),
+                };
+                ("Check for updates", sub, Control::Button(button.into()))
+            },
         ]
     }
 
@@ -270,6 +306,10 @@ impl App {
                 Control::Chip(text) => {
                     let w = (self.fonts.width(text, 12.5 * s, Face::Medium) / s + 40.0).min(200.0);
                     v.push((Hit::Gpu, self.r(right - w, y, w, PILL_H)));
+                }
+                Control::Button(text) => {
+                    let w = self.fonts.width(text, 12.5 * s, Face::Medium) / s + 28.0;
+                    v.push((Hit::Update, self.r(right - w, y, w, PILL_H)));
                 }
             }
         }
@@ -469,7 +509,7 @@ impl App {
             }
             self.fonts.draw(pm, label, 13.0 * s, Face::Medium, PAD * s, (y + 19.0) * s, S100, 1.0);
             // the sub-line stops short of the control
-            let ctl_left = hits.iter().filter(|(h, _)| matches!(h, Hit::Opt(r, _) if *r as usize == i) || (i == 3 && matches!(h, Hit::Step(_))) || (i == 4 && *h == Hit::Gpu)).map(|(_, r)| r.left()).fold(f32::MAX, f32::min);
+            let ctl_left = hits.iter().filter(|(h, _)| matches!(h, Hit::Opt(r, _) if *r as usize == i) || (i == 3 && matches!(h, Hit::Step(_))) || (i == 4 && *h == Hit::Gpu) || (i == 6 && *h == Hit::Update)).map(|(_, r)| r.left()).fold(f32::MAX, f32::min);
             let subw = (ctl_left - 12.0 * s - PAD * s).max(40.0 * s);
             let t = self.fonts.fit(&sub, 11.5 * s, Face::Ui, subw);
             self.fonts.draw(pm, &t, 11.5 * s, Face::Ui, PAD * s, (y + 35.0) * s, S500, 1.0);
@@ -514,6 +554,21 @@ impl App {
                         let t = self.fonts.fit(&text, 12.5 * s, Face::Medium, r.width() - 36.0 * s);
                         self.fonts.draw(pm, &t, 12.5 * s, Face::Medium, r.left() + 12.0 * s, r.top() + 18.5 * s, gfx::mix(S300, S100, a), 1.0);
                         gfx::icon(pm, Icon::Chevron, r.right() - 15.0 * s, r.top() + r.height() / 2.0, 14.0 * s, gfx::mix(S400, S100, a), 1.0);
+                    }
+                }
+                Control::Button(text) => {
+                    if let Some((h, r)) = hits.iter().find(|(h, _)| *h == Hit::Update) {
+                        let a = self.fades.amount(*h);
+                        let busy = matches!(self.update, Upd::Checking | Upd::Downloading(_));
+                        let found = matches!(self.update, Upd::Found(_));
+                        if found {
+                            gfx::rrect(pm, *r, 6.0 * s, ACCENT_FILL, 0.85 + 0.15 * a);
+                        } else {
+                            gfx::rrect(pm, *r, 6.0 * s, PANEL2, 0.7 + 0.3 * a);
+                            gfx::rstroke(pm, *r, 6.0 * s, 1.0 * s, gfx::mix(LINE, S600, a), 1.0);
+                        }
+                        let c = if busy { S500 } else if found { 0xFFFFFF } else { gfx::mix(S300, S100, a) };
+                        self.fonts.center(pm, &text, 12.5 * s, Face::Medium, r.left() + r.width() / 2.0, r.top() + 18.5 * s, c, 1.0);
                     }
                 }
             }
@@ -628,6 +683,21 @@ impl App {
                 s.sound_offset_ms = (s.sound_offset_ms + 5.0 * d as f64).clamp(-200.0, 200.0);
                 self.configure();
             }
+            Hit::Update => match self.update {
+                Upd::Checking | Upd::Downloading(_) => {}
+                Upd::Found(_) => return After::UpdateAsk,
+                _ => {
+                    self.update = Upd::Checking;
+                    let hwnd = self.hwnd.0 as isize;
+                    std::thread::spawn(move || {
+                        let r = crate::update::latest();
+                        *UPD_DONE.lock().unwrap() = Some(UpdDone::Checked(r));
+                        unsafe {
+                            let _ = PostMessageW(Some(HWND(hwnd as _)), WM_UPDATE, WPARAM(0), LPARAM(0));
+                        }
+                    });
+                }
+            },
             Hit::Gpu => {
                 if let Some((_, r)) = self.hits().into_iter().find(|(h, _)| *h == Hit::Gpu) {
                     let mut pt = POINT { x: r.left() as i32, y: r.bottom() as i32 + 2 };
@@ -775,6 +845,80 @@ fn gpu_menu(hwnd: HWND, x: i32, y: i32) {
     });
 }
 
+fn ask(hwnd: HWND, text: &str) -> bool {
+    let (t, c) = (wide(text), wide("EZ-smooth"));
+    unsafe { MessageBoxW(Some(hwnd), PCWSTR(t.as_ptr()), PCWSTR(c.as_ptr()), MB_YESNO | MB_ICONQUESTION) == IDYES }
+}
+
+/// A newer release was found: download it only if the user says yes.
+fn update_ask(hwnd: HWND) {
+    let Some(Some((version, url, name))) = with_app(|a| match &a.update {
+        Upd::Found(r) => Some((r.version.clone(), r.url.clone(), r.name.clone())),
+        _ => None,
+    }) else {
+        return;
+    };
+    let text = format!(
+        "EZ-smooth {version} is available (you have {}).\n\nDownload it from GitHub now? It is saved next to this one as {name}; this version stays as it is.",
+        env!("CARGO_PKG_VERSION")
+    );
+    if !ask(hwnd, &text) {
+        return;
+    }
+    with_app(|a| {
+        a.update = Upd::Downloading(version.clone());
+        a.redraw();
+    });
+    let h = hwnd.0 as isize;
+    std::thread::spawn(move || {
+        let r = crate::update::download(&crate::update::Release { version, url, name });
+        *UPD_DONE.lock().unwrap() = Some(UpdDone::Downloaded(r));
+        unsafe {
+            let _ = PostMessageW(Some(HWND(h as _)), WM_UPDATE, WPARAM(0), LPARAM(0));
+        }
+    });
+}
+
+/// A check or download finished.
+fn update_done(hwnd: HWND) {
+    let Some(done) = UPD_DONE.lock().unwrap().take() else { return };
+    match done {
+        UpdDone::Checked(r) => {
+            with_app(|a| {
+                a.update = match r {
+                    Ok(r) if crate::update::newer(&r.version) => Upd::Found(r),
+                    Ok(_) => Upd::Current,
+                    Err(e) => Upd::Failed(e),
+                };
+                a.redraw();
+            });
+        }
+        UpdDone::Downloaded(Err(e)) => {
+            with_app(|a| {
+                a.update = Upd::Failed(e);
+                a.redraw();
+            });
+        }
+        UpdDone::Downloaded(Ok(path)) => {
+            with_app(|a| {
+                a.update = Upd::Current;
+                a.redraw();
+            });
+            let text = format!("Saved as {}.\n\nOpen the new version now? This one closes.", path.display());
+            if ask(hwnd, &text) {
+                unsafe {
+                    let m = MUTEX.swap(0, Relaxed);
+                    if m != 0 {
+                        let _ = CloseHandle(HANDLE(m as _));
+                    }
+                    let _ = DestroyWindow(hwnd);
+                }
+                let _ = std::process::Command::new(&path).spawn();
+            }
+        }
+    }
+}
+
 fn run_after(hwnd: HWND, a: After) {
     unsafe {
         match a {
@@ -786,6 +930,7 @@ fn run_after(hwnd: HWND, a: After) {
                 let _ = ShowWindow(hwnd, SW_MINIMIZE);
             }
             After::GpuMenu(x, y) => gpu_menu(hwnd, x, y),
+            After::UpdateAsk => update_ask(hwnd),
         }
     }
 }
@@ -873,6 +1018,10 @@ fn tray_menu(hwnd: HWND) {
 }
 
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    if msg == WM_UPDATE {
+        update_done(hwnd);
+        return LRESULT(0);
+    }
     if msg == WM_TRAY {
         match lp.0 as u32 {
             WM_LBUTTONUP => show_window(hwnd),
@@ -1044,7 +1193,7 @@ fn hicon(pm: &Pixmap) -> Option<HICON> {
 pub fn run() {
     unsafe {
         // One window: a second start brings the first to the front.
-        let _mutex = CreateMutexW(None, false, w!("Local\\EZ-smooth-single-instance"));
+        let mutex = CreateMutexW(None, false, w!("Local\\EZ-smooth-single-instance"));
         if GetLastError() == ERROR_ALREADY_EXISTS {
             if let Ok(h) = FindWindowW(CLASS, PCWSTR::null()) {
                 let _ = ShowWindow(h, SW_RESTORE);
@@ -1052,6 +1201,7 @@ pub fn run() {
             }
             return;
         }
+        MUTEX.store(mutex.map_or(0, |m| m.0 as isize), Relaxed);
         // a run that was cut short may have left a player turned down
         crate::audio::restore_journal();
         dark_menus();
@@ -1108,6 +1258,7 @@ pub fn run() {
             adapters: crate::gpu::adapters(),
             flash: None,
             hotkey,
+            update: Upd::Idle,
             bits: Vec::new(),
         };
         APP.with(|a| *a.borrow_mut() = Some(app));

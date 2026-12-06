@@ -19,6 +19,7 @@ mod rife;
 mod selftest;
 mod testplayer;
 mod ui;
+mod update;
 
 use engine::{Cmd, Engine, Flow, Settings};
 use selftest::{err, R};
@@ -76,6 +77,9 @@ Plus Jakarta Sans (Tokotype):
         Some("--tone") => audio::tone(&args[1..]),
         Some("--audio-probe") => audio::probe(&args[1..]),
         Some("--audio-sessions") => audio::sessions(),
+        Some("--check-update") => update::latest().map(|r| {
+            println!("latest on GitHub: {} ({}){}", r.version, r.name, if update::newer(&r.version) { ", newer than this one" } else { "" });
+        }),
         Some("--audio-test") => audio::test(&args[1..]),
         Some("--audio-guard") => audio::guard(&args[1..]),
         Some("--audio-clocks") => audio::clocks(&args[1..]),
